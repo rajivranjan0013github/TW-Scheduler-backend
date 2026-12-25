@@ -5,7 +5,38 @@ import Media from '../models/Media.js';
 import SavedCaption from '../models/SavedCaption.js';
 import { analyzeProductUrl } from '../services/productAnalysisService.js';
 import { formatGeminiAttemptFailures, getGeminiModelCandidates } from '../services/geminiModels.js';
-import { filterProductFeatures } from '../services/videoAiService.js';
+
+const TRIVIAL_UI_REGEX = /^(color|colour|brush|undo|redo|delete|eraser?|clear|zoom|palette|slider|picker|size|send\s*message|tap\s*button|click\s*button|keyboard|scroll|navigation|close\s*modal)\b/i;
+
+const cleanProductFeature = (feature = '') => {
+  const cleaned = String(feature || '')
+    .trim()
+    .replace(/\b(display|functionality|action|mechanic|interface|screen)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || cleaned.length < 3) return '';
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+};
+
+const filterProductFeatures = (features = [], limit = 6) => {
+  if (!Array.isArray(features)) return [];
+  const seen = new Set();
+  const result = [];
+
+  for (const raw of features) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || TRIVIAL_UI_REGEX.test(trimmed)) continue;
+    const cleaned = cleanProductFeature(trimmed);
+    if (!cleaned || TRIVIAL_UI_REGEX.test(cleaned)) continue;
+    const lower = cleaned.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    result.push(cleaned);
+    if (result.length >= limit) break;
+  }
+
+  return result;
+};
 
 const router = express.Router();
 

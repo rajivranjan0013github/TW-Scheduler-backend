@@ -162,5 +162,8 @@ MediaSchema.index({ campaignId: 1, socialAccountIds: 1, createdAt: -1 });
 MediaSchema.index({ campaignId: 1, userId: 1 });
 MediaSchema.index({ scope: 1, folderId: 1, createdAt: -1 });
 MediaSchema.index({ scope: 1, userId: 1, createdAt: -1 });
+MediaSchema.index({ campaignId: 1, 'sourceUsage.firstVideoId': 1 }, { sparse: true });
+MediaSchema.index({ campaignId: 1, 'sourceUsage.secondVideoId': 1 }, { sparse: true });
+MediaSchema.index({ campaignId: 1, 'sourceUsage.musicId': 1 }, { sparse: true });
 
 export default mongoose.models.Media || mongoose.model('Media', MediaSchema);

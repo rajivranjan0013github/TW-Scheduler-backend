@@ -17,7 +17,6 @@ import { protect, authorize, resolveHandlerPreview } from '../middleware/auth.js
 import { getOriginalStorageKey, getThumbnailStorageKey } from '../utils/storageKeys.js';
 import { generateThumbnailFromBuffer, ensureMediaThumbnail } from '../services/videoThumbnailService.js';
 import { ensureDefaultCampaignFolders, ensureCreatorFolder } from '../services/campaignFolderService.js';
-import { analyzeMediaVideo } from '../services/videoAiService.js';
 import path from 'path';
 import { Readable } from 'node:stream';
 
@@ -123,20 +122,32 @@ const findReadableFolder = async (req, res, folderId, campaignId) => {
 };
 
 const getDescendantFolderIds = async (rootFolderId, scope, campaignId) => {
+  const allFolders = await Folder.find(
+    scope === 'global' ? { scope: 'global' } : { campaignId }
+  ).select('_id parentFolderId').lean();
+
+  const childrenByParent = new Map();
+  for (const folder of allFolders) {
+    if (!folder.parentFolderId) continue;
+    const parentKey = String(folder.parentFolderId);
+    if (!childrenByParent.has(parentKey)) childrenByParent.set(parentKey, []);
+    childrenByParent.get(parentKey).push(folder._id);
+  }
+
   const folderIds = [rootFolderId];
+  const visited = new Set([String(rootFolderId)]);
   const queue = [rootFolderId];
 
   while (queue.length > 0) {
     const parentFolderId = queue.shift();
-    const children = await Folder.find({
-      parentFolderId,
-      ...(scope === 'global' ? { scope: 'global' } : { campaignId }),
-    }).select('_id');
-    children.forEach((child) => {
-      const childId = child._id;
+    const children = childrenByParent.get(String(parentFolderId)) || [];
+    for (const childId of children) {
+      const childKey = String(childId);
+      if (visited.has(childKey)) continue;
+      visited.add(childKey);
       folderIds.push(childId);
       queue.push(childId);
-    });
+    }
   }
 
   return folderIds;
@@ -421,7 +432,7 @@ router.get('/proxy', async (req, res) => {
       headers.range = req.headers.range;
     }
 
-    const response = await fetch(url, { headers });
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(30000) });
 
     // Set headers
     res.setHeader('Cache-Control', 'public, max-age=86400');
@@ -450,14 +461,25 @@ router.get('/proxy', async (req, res) => {
     }
 
     const reader = response.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
+    const cancelReader = () => {
+      reader.cancel().catch(() => {});
+    };
+    res.on('close', cancelReader);
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done || res.destroyed) {
+          break;
+        }
+        const canContinue = res.write(Buffer.from(value));
+        if (!canContinue) {
+          await new Promise((resolve) => res.once('drain', resolve));
+        }
       }
-      res.write(Buffer.from(value));
+      if (!res.destroyed) res.end();
+    } finally {
+      res.off('close', cancelReader);
     }
-    res.end();
   } catch (error) {
     console.error('Proxy error:', error.message);
     if (!res.headersSent) {
@@ -868,19 +890,26 @@ router.delete('/folders/:id', protect, authorize('owner', 'admin'), async (req, 
     const folderScope = normalizeScope(folder.scope);
     if (folderScope === 'global' && !requireGlobalPermission(req, res)) return;
 
+    const scopeFilter = folderScope === 'global'
+      ? { scope: 'global' }
+      : folderScope === 'personal'
+        ? { scope: 'personal', userId: req.user._id }
+        : { campaignId };
+    const descendantIds = await getDescendantFolderIds(folder._id, folderScope, campaignId);
     const mediaQuery = {
-      folderId: id,
-      ...(folderScope === 'global' ? { scope: 'global' } : { campaignId }),
+      folderId: { $in: descendantIds },
+      ...scopeFilter,
     };
-    const mediaItems = await Media.find(mediaQuery).select('storageKey thumbnailStorageKey');
-    for (const mediaItem of mediaItems) {
-      await deleteFile(mediaItem.storageKey);
-      if (mediaItem.thumbnailStorageKey) {
-        await deleteFile(mediaItem.thumbnailStorageKey);
-      }
+    const mediaItems = await Media.find(mediaQuery).select('storageKey thumbnailStorageKey').lean();
+    for (let i = 0; i < mediaItems.length; i += 8) {
+      const batch = mediaItems.slice(i, i + 8);
+      await Promise.allSettled(batch.flatMap((mediaItem) => [
+        deleteFile(mediaItem.storageKey),
+        ...(mediaItem.thumbnailStorageKey ? [deleteFile(mediaItem.thumbnailStorageKey)] : []),
+      ]));
     }
 
-    await Folder.deleteOne({ _id: id, ...(folderScope === 'global' ? { scope: 'global' } : { campaignId }) });
+    await Folder.deleteMany({ _id: { $in: descendantIds }, ...scopeFilter });
     await Media.deleteMany(mediaQuery);
     res.status(200).json({ message: 'Folder deleted successfully' });
   } catch (error) {
@@ -943,18 +972,9 @@ router.get('/showcase', protect, async (req, res) => {
       $or: orConditions,
     })
       .populate('socialAccountIds', 'name username platform avatarUrl isConnected')
-      .sort({ uploadBatchCreatedAt: -1, uploadOrder: 1, createdAt: -1 });
-
-    // Trigger analysis in background for any unanalyzed showcase videos
-    mediaList.forEach((media) => {
-      if (media.aiStatus === 'none' || media.aiStatus === 'pending') {
-        media.aiStatus = 'processing';
-        media.save().catch(() => { });
-        analyzeMediaVideo(media._id, { mode: 'app_showcase', campaignId }).catch((err) => {
-          console.error(`[media.js] Error auto-analyzing showcase video ${media._id}:`, err);
-        });
-      }
-    });
+      .sort({ uploadBatchCreatedAt: -1, uploadOrder: 1, createdAt: -1 })
+      .limit(200)
+      .lean();
 
     return res.status(200).json(mediaList);
   } catch (error) {
@@ -1075,10 +1095,14 @@ router.get('/', protect, resolveHandlerPreview, async (req, res) => {
 
     let dbQuery = Media.find(query)
       .populate('socialAccountIds', 'name username platform avatarUrl isConnected')
-      .sort({ uploadBatchCreatedAt: -1, uploadOrder: 1, createdAt: -1 });
+      .sort({ uploadBatchCreatedAt: -1, uploadOrder: 1, createdAt: -1 })
+      .lean();
 
     if (querySkip !== undefined && queryLimit !== undefined) {
-      dbQuery = dbQuery.skip(querySkip).limit(queryLimit);
+      const cappedLimit = Math.min(200, Math.max(1, queryLimit));
+      dbQuery = dbQuery.skip(querySkip).limit(cappedLimit);
+    } else {
+      dbQuery = dbQuery.limit(500);
     }
 
     const media = await dbQuery;
@@ -1215,9 +1239,14 @@ router.post('/direct-upload/complete', protect, authorize('owner', 'admin', 'edi
       return res.status(400).json({ message: 'Upload storage key does not match this media asset.' });
     }
 
+    const existingScopeFilter = scopeContext.scope === 'global'
+      ? { scope: 'global' }
+      : scopeContext.scope === 'personal'
+        ? { scope: 'personal', userId: req.user._id }
+        : { campaignId: scopeContext.campaignId };
     const existing = await Media.findOne({
       _id: mediaId,
-      ...(scopeContext.scope === 'global' ? { scope: 'global' } : { campaignId: scopeContext.campaignId }),
+      ...existingScopeFilter,
     })
       .populate('socialAccountIds', 'name username platform avatarUrl isConnected');
     if (existing) {
@@ -1277,18 +1306,9 @@ router.post('/direct-upload/complete', protect, authorize('owner', 'admin', 'edi
       size: Number(size) || undefined,
     });
 
-    if (mediaType === 'video') {
-      if (!thumbnailUrl) {
-        // Trigger background fallback to extract frame using ffmpeg
-        ensureMediaThumbnail(media._id).catch(() => { });
-      }
-      media.aiStatus = 'processing';
-      await media.save();
-      // Asynchronously analyze with Gemini (non-blocking)
-      const explicitMode = aiMode === 'app_showcase' || aiMode === 'reaction' ? aiMode : undefined;
-      analyzeMediaVideo(media._id, { mode: explicitMode }).catch((err) => {
-        console.error(`[media.js] Failed to analyze video ${media._id}:`, err);
-      });
+    if (mediaType === 'video' && !thumbnailUrl) {
+      // Trigger background fallback to extract frame using ffmpeg
+      ensureMediaThumbnail(media._id).catch(() => { });
     }
 
     const populated = await Media.findById(media._id)
@@ -1396,7 +1416,7 @@ router.post('/upload', protect, resolveHandlerPreview, authorize('owner', 'admin
 
     // Auto-assign schedule uploads or handler device uploads to campaign's Generated folder if folderId is not specified
     if (!scopeContext.folderId && scopeContext.campaignId) {
-      const isScheduleUpload = parsedSourceUsage === 'schedule'
+      const isScheduleUpload = sourceUsage === 'schedule'
         || tagList.some((t) => t === 'schedule' || t === 'generated');
 
       if (isScheduleUpload) {
@@ -1541,109 +1561,15 @@ router.post('/upload', protect, resolveHandlerPreview, authorize('owner', 'admin
     const populated = await Media.findById(media._id)
       .populate('socialAccountIds', 'name username platform avatarUrl isConnected');
 
-    if (mediaType === 'video') {
-      if (!thumbnailUrl) {
-        // Buffer extraction failed; retry in the background from the stored URL
-        ensureMediaThumbnail(media._id).catch(() => { });
-      }
-      media.aiStatus = 'processing';
-      await media.save();
-      const explicitMode = aiMode === 'app_showcase' || aiMode === 'reaction' ? aiMode : undefined;
-      analyzeMediaVideo(media._id, { mode: explicitMode }).catch((err) => {
-        console.error(`[media.js] Failed to analyze video ${media._id}:`, err);
-      });
+    if (mediaType === 'video' && !thumbnailUrl) {
+      // Buffer extraction failed; retry in the background from the stored URL
+      ensureMediaThumbnail(media._id).catch(() => { });
     }
 
     res.status(201).json(populated);
   } catch (error) {
     console.error('Upload error in route:', error);
     res.status(500).json({ message: error.message });
-  }
-});
-
-// @desc    Get AI analysis status/results for one video media asset
-// @route   GET /api/media/:id/analyze-ai
-// @access  Private
-router.get('/:id/analyze-ai', protect, async (req, res) => {
-  const { id } = req.params;
-
-  try {
-    const isConnected = getDBStatus();
-    if (!isConnected) {
-      const mediaItem = mockStore.media.find((item) => String(item._id) === String(id));
-      if (!mediaItem) {
-        return res.status(404).json({ message: 'Media not found' });
-      }
-      return res.status(200).json({
-        _id: mediaItem._id,
-        type: mediaItem.type,
-        tags: mediaItem.tags || [],
-        aiStatus: mediaItem.aiStatus || 'pending',
-        aiError: mediaItem.aiError || '',
-        aiProcessedAt: mediaItem.aiProcessedAt,
-        aiAnalysis: mediaItem.aiAnalysis,
-      });
-    }
-
-    const campaignId = requireCampaignId(req, res);
-    if (!campaignId) return;
-
-    const media = await Media.findOne({
-      _id: id,
-      ...getReadableScopeQuery(campaignId),
-    })
-      .select('_id name type url thumbnailUrl size tags aiStatus aiError aiProcessedAt aiAnalysis')
-      .lean();
-
-    if (!media) {
-      return res.status(404).json({ message: 'Media not found' });
-    }
-    if (media.type !== 'video') {
-      return res.status(400).json({ message: 'AI video analysis is only available for video files.' });
-    }
-
-    return res.status(200).json(media);
-  } catch (error) {
-    console.error('Error refreshing AI analysis status:', error);
-    return res.status(500).json({ message: error.message || 'Failed to refresh AI analysis status.' });
-  }
-});
-
-// @desc    Trigger or re-run AI analysis on a video media asset
-// @route   POST /api/media/:id/analyze-ai
-// @access  Private (Owner, Admin, Editor)
-router.post('/:id/analyze-ai', protect, authorize('owner', 'admin', 'editor'), async (req, res) => {
-  const { id } = req.params;
-  try {
-    const campaignId = requireCampaignId(req, res);
-    if (!campaignId) return;
-    const media = await Media.findOne({
-      _id: id,
-      ...getReadableScopeQuery(campaignId),
-    });
-    if (!media) {
-      return res.status(404).json({ message: 'Media not found' });
-    }
-    if (media.type !== 'video') {
-      return res.status(400).json({ message: 'AI video analysis is only available for video files.' });
-    }
-
-    media.aiStatus = 'processing';
-    media.aiError = '';
-    await media.save();
-
-    // Trigger analysis asynchronously in background (auto-resolving mode if not explicitly provided)
-    const explicitMode = req.body?.mode === 'app_showcase' || req.body?.mode === 'reaction'
-      ? req.body.mode
-      : undefined;
-    analyzeMediaVideo(media._id, { mode: explicitMode, campaignId }).catch((err) => {
-      console.error(`[media.js] Manual AI analysis failed for ${media._id}:`, err);
-    });
-
-    res.status(200).json({ message: 'AI video analysis started', media });
-  } catch (error) {
-    console.error('Error starting AI analysis:', error);
-    res.status(500).json({ message: error.message || 'Failed to start AI analysis.' });
   }
 });
 

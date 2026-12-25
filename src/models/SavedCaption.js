@@ -14,4 +14,6 @@ const SavedCaptionSchema = new mongoose.Schema({
   },
 }, { timestamps: true });
 
+SavedCaptionSchema.index({ userId: 1, createdAt: -1 });
+
 export default mongoose.models.SavedCaption || mongoose.model('SavedCaption', SavedCaptionSchema);

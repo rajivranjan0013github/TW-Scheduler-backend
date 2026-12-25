@@ -128,37 +128,49 @@ export const publishPostJob = async (postId) => {
   let post = null;
 
   try {
+    const nowPlusGrace = new Date(Date.now() + 1000);
     if (!isConnected) {
       post = mockStore.scheduledPosts.find(p => p._id === postId);
+      if (!post) {
+        throw new Error(`Scheduled post not found: ${postId}`);
+      }
+      const mode = post.scheduleMode || 'auto';
+      if (!['auto', 'hybrid'].includes(mode) || post.status !== 'scheduled') {
+        return;
+      }
+      const scheduledAtMs = new Date(post.scheduledAt).getTime();
+      if (Number.isFinite(scheduledAtMs) && scheduledAtMs > nowPlusGrace.getTime()) {
+        return;
+      }
+      post.status = 'publishing';
+      post.publishError = '';
+      post.updatedAt = new Date();
     } else {
-      post = await ScheduledPost.findById(postId)
+      // Atomically claim the post so concurrent workers or retries cannot double-publish
+      post = await ScheduledPost.findOneAndUpdate(
+        {
+          _id: postId,
+          status: 'scheduled',
+          $or: [
+            { scheduleMode: { $in: ['auto', 'hybrid'] } },
+            { scheduleMode: { $exists: false } },
+          ],
+          scheduledAt: { $lte: nowPlusGrace },
+        },
+        {
+          $set: { status: 'publishing', publishError: '' },
+        },
+        { returnDocument: 'after' }
+      )
         .populate('socialAccountIds')
         .populate('mediaIds');
-    }
 
-    if (!post) {
-      throw new Error(`Scheduled post not found: ${postId}`);
-    }
-
-    const mode = post.scheduleMode || 'auto';
-    if (!['auto', 'hybrid'].includes(mode) || !['scheduled', 'publishing'].includes(post.status)) {
-      return;
-    }
-
-    // MongoDB is the scheduling source of truth. If an older BullMQ job fires
-    // after a reschedule, do not publish early; the queue reconciler will add
-    // the job again for the updated time after this stale job completes.
-    const scheduledAtMs = new Date(post.scheduledAt).getTime();
-    if (post.status === 'scheduled' && Number.isFinite(scheduledAtMs) && scheduledAtMs > Date.now() + 1000) {
-      return;
-    }
-
-    if (post.status === 'scheduled') {
-      post.status = 'publishing';
-      if (isConnected) {
-        await post.save();
-      } else {
-        post.updatedAt = new Date();
+      if (!post) {
+        const exists = await ScheduledPost.exists({ _id: postId });
+        if (!exists) {
+          throw new Error(`Scheduled post not found: ${postId}`);
+        }
+        return;
       }
     }
 
@@ -180,8 +192,21 @@ export const publishPostJob = async (postId) => {
       throw new Error('No social accounts connected to this scheduled post.');
     }
 
-    // Success and response metadata
-    const publishResponses = [];
+    // Success and response metadata (preserve any prior partial successes on retry)
+    let publishResponses = [];
+    if (post.publishResponseId) {
+      try {
+        const parsed = JSON.parse(post.publishResponseId);
+        if (Array.isArray(parsed)) publishResponses = parsed;
+      } catch {
+        publishResponses = [];
+      }
+    }
+    const publishedAccountIds = new Set(
+      publishResponses
+        .filter((r) => r?.accountId && r?.publishId)
+        .map((r) => String(r.accountId))
+    );
 
     if (!isConnected || !isLivePublishingEnabled()) {
       // In development or simulation mode, simulate publication safely without calling external APIs
@@ -203,8 +228,12 @@ export const publishPostJob = async (postId) => {
         post.updatedAt = new Date();
       }
     } else {
-      // Call actual Meta API for each connected account
+      // Call actual provider API for each connected account
       for (const account of accounts) {
+        const accountIdStr = String(account._id || account);
+        if (publishedAccountIds.has(accountIdStr)) {
+          continue;
+        }
         let publishedId = null;
         const mainMedia = mediaFiles[0]; // Grab first attached media file if any
         const freshAccount = await ensureFreshAccountToken(account);
@@ -260,6 +289,10 @@ export const publishPostJob = async (postId) => {
           platform: freshAccount.platform,
           publishId: publishedId,
         });
+        publishedAccountIds.add(accountIdStr);
+        // Persist incremental progress so a failure on a later account never forgets this publish
+        post.publishResponseId = JSON.stringify(publishResponses);
+        await post.save();
       }
 
       post.status = 'published_auto';

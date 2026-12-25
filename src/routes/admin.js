@@ -1247,6 +1247,7 @@ router.get('/social-accounts', protect, authorize('owner', 'admin'), async (req,
     }
 
     const accounts = await SocialAccount.find(accountQuery)
+      .select('-accessToken -refreshToken')
       .populate('userId', 'name email')
       .populate('campaignId', 'name status')
       .sort({ platform: 1, name: 1 })

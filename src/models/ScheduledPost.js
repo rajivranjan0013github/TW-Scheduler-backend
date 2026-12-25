@@ -133,5 +133,7 @@ ScheduledPostSchema.index({ status: 1, scheduleMode: 1, scheduledAt: 1 });
 ScheduledPostSchema.index({ campaignId: 1, status: 1, scheduledAt: 1 });
 ScheduledPostSchema.index({ campaignId: 1, socialAccountIds: 1, status: 1, scheduledAt: 1 });
 ScheduledPostSchema.index({ campaignId: 1, userId: 1, status: 1 });
+ScheduledPostSchema.index({ status: 1, manualPostedAt: -1 }, { sparse: true });
+ScheduledPostSchema.index({ manualDownloadedAt: 1 }, { sparse: true });
 
 export default mongoose.models.ScheduledPost || mongoose.model('ScheduledPost', ScheduledPostSchema);

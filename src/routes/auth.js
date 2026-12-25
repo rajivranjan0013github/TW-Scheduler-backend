@@ -69,7 +69,10 @@ router.post('/login', async (req, res) => {
           audience: process.env.GOOGLE_CLIENT_ID,
         });
         const payload = ticket.getPayload();
-        email = payload.email;
+        if (!payload?.email_verified) {
+          return res.status(401).json({ message: 'Google account email must be verified.' });
+        }
+        email = String(payload.email || '').trim().toLowerCase();
         name = payload.name;
         avatar = payload.picture;
         googleId = payload.sub;
@@ -82,13 +85,17 @@ router.post('/login', async (req, res) => {
         const response = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
           headers: {
             'Authorization': `Bearer ${accessToken}`
-          }
+          },
+          signal: AbortSignal.timeout(15000),
         });
         if (!response.ok) {
           throw new Error(`Google API returned status ${response.status}`);
         }
         const payload = await response.json();
-        email = payload.email;
+        if (!payload?.email_verified) {
+          return res.status(401).json({ message: 'Google account email must be verified.' });
+        }
+        email = String(payload.email || '').trim().toLowerCase();
         name = payload.name;
         avatar = payload.picture;
         googleId = payload.sub;
@@ -304,20 +311,24 @@ router.post('/meta-deauthorize', async (req, res) => {
 // @route   GET /api/auth/meta-data-deletion/status/:code
 // @access  Public
 router.get('/meta-data-deletion/status/:code', async (req, res) => {
-  const code = String(req.params.code || '');
-  if (!/^[a-f0-9]{48}$/i.test(code)) {
-    return res.status(404).json({ message: 'Deletion request not found.' });
-  }
+  try {
+    const code = String(req.params.code || '');
+    if (!/^[a-f0-9]{48}$/i.test(code)) {
+      return res.status(404).json({ message: 'Deletion request not found.' });
+    }
 
-  const request = await DataDeletionRequest.findOne({
-    confirmationCodeHash: hashDeletionCode(code),
-    expiresAt: { $gt: new Date() },
-  }).select('status completedAt').lean();
+    const request = await DataDeletionRequest.findOne({
+      confirmationCodeHash: hashDeletionCode(code),
+      expiresAt: { $gt: new Date() },
+    }).select('status completedAt').lean();
 
-  if (!request) {
-    return res.status(404).json({ message: 'Deletion request not found.' });
+    if (!request) {
+      return res.status(404).json({ message: 'Deletion request not found.' });
+    }
+    return res.status(200).json({ status: request.status, completedAt: request.completedAt });
+  } catch (error) {
+    return res.status(500).json({ message: 'Failed to check deletion status.' });
   }
-  return res.status(200).json({ status: request.status, completedAt: request.completedAt });
 });
 
 export default router;

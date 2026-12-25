@@ -93,6 +93,14 @@ const recordMessage = async (account, conversation, message, { countUnread = tru
   }
   if (Object.keys(update.$set).length || update.$inc) {
     await Conversation.updateOne({ _id: conversation._id }, update);
+    if (isNewest) {
+      conversation.lastMessageText = update.$set.lastMessageText;
+      conversation.lastMessageDirection = update.$set.lastMessageDirection;
+      conversation.lastMessageAt = update.$set.lastMessageAt;
+    }
+    if (update.$set.lastInboundAt) {
+      conversation.lastInboundAt = update.$set.lastInboundAt;
+    }
   }
   return true;
 };
@@ -111,7 +119,10 @@ export const handleIncomingMessage = async (event) => {
     const conversation = await findOrCreateConversation(account, event.participantId);
     await recordMessage(account, conversation, event);
     try {
-      await refreshProfileIfStale(await ensureFreshAccountToken(account), conversation);
+      const lastFetchedMs = conversation.profileFetchedAt ? new Date(conversation.profileFetchedAt).getTime() : 0;
+      if (!lastFetchedMs || Date.now() - lastFetchedMs >= 24 * 60 * 60 * 1000) {
+        await refreshProfileIfStale(await ensureFreshAccountToken(account), conversation);
+      }
     } catch (error) {
       console.warn(`[Inbox] Profile refresh skipped for ${account.name}:`, error.message);
     }
@@ -136,7 +147,7 @@ export const syncConversations = async (account, { force = false } = {}) => {
       });
       // Oldest first so the conversation preview ends on the newest message
       for (const message of [...thread.messages].reverse()) {
-        const saved = await recordMessage(freshAccount, await Conversation.findById(conversation._id), {
+        const saved = await recordMessage(freshAccount, conversation, {
           mid: message.id,
           direction: message.fromId === thread.participant.id ? 'in' : 'out',
           text: message.text,

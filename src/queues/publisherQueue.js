@@ -199,8 +199,16 @@ export const syncPostInQueue = async (post) => {
       throw error;
     }
     if (state === 'delayed') {
-      await existingJob.changeDelay(delay);
-      return { synced: true, action: 'rescheduled' };
+      const existingTargetMs = (existingJob.timestamp || 0) + (existingJob.delay || 0);
+      const desiredTargetMs = Date.now() + delay;
+      if (Math.abs(existingTargetMs - desiredTargetMs) > 2000) {
+        await existingJob.changeDelay(delay);
+        return { synced: true, action: 'rescheduled' };
+      }
+      return { synced: true, action: 'unchanged' };
+    }
+    if ((state === 'waiting' || state === 'prioritized') && delay <= 1000) {
+      return { synced: true, action: 'unchanged' };
     }
     await existingJob.remove();
   }
@@ -269,37 +277,36 @@ const startPublishQueueReconciler = () => {
   }, PUBLISH_QUEUE_RECONCILE_INTERVAL_MS);
 };
 
+let intervalFallbackRunning = false;
+
 const startIntervalFallback = () => {
   if (intervalFallbackId) clearInterval(intervalFallbackId);
 
   // Check every 10 seconds for scheduled posts
   intervalFallbackId = setInterval(async () => {
+    if (intervalFallbackRunning) return;
+    intervalFallbackRunning = true;
     const now = new Date();
     const isConnected = getDBStatus();
 
-    if (!isConnected) {
-      // Process mockStore scheduled posts
-      const postsToPublish = mockStore.scheduledPosts.filter(
-        p => p.status === 'scheduled'
-          && ['auto', 'hybrid'].includes(p.scheduleMode || 'auto')
-          && new Date(p.scheduledAt) <= now
-      );
+    try {
+      if (!isConnected) {
+        // Process mockStore scheduled posts
+        const postsToPublish = mockStore.scheduledPosts.filter(
+          p => p.status === 'scheduled'
+            && ['auto', 'hybrid'].includes(p.scheduleMode || 'auto')
+            && new Date(p.scheduledAt) <= now
+        );
 
-      for (const post of postsToPublish) {
-        post.status = 'publishing';
-        
-        // Run publishing job simulation
-        setTimeout(async () => {
+        for (const post of postsToPublish) {
           try {
             await publishPostJob(post._id);
           } catch (err) {
             console.error('Sandbox publication failed:', err.message);
           }
-        }, 1000);
-      }
-    } else {
-      // Process connected MongoDB posts
-      try {
+        }
+      } else {
+        // Process connected MongoDB posts
         const postsToPublish = await ScheduledPost.find({
           status: 'scheduled',
           $or: [
@@ -307,23 +314,20 @@ const startIntervalFallback = () => {
             { scheduleMode: { $exists: false } },
           ],
           scheduledAt: { $lte: now }
-        });
+        }).select('_id').lean();
 
         for (const post of postsToPublish) {
-          post.status = 'publishing';
-          await post.save();
-          
-          setTimeout(async () => {
-            try {
-              await publishPostJob(post._id);
-            } catch (err) {
-              console.error('DB Cron publication failed:', err.message);
-            }
-          }, 1000);
+          try {
+            await publishPostJob(post._id);
+          } catch (err) {
+            console.error('DB Cron publication failed:', err.message);
+          }
         }
-      } catch (error) {
-        console.error('Error in local database queue poll:', error.message);
       }
+    } catch (error) {
+      console.error('Error in local database queue poll:', error.message);
+    } finally {
+      intervalFallbackRunning = false;
     }
   }, 10000); // 10 seconds check
 };

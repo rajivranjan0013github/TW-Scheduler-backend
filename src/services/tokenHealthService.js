@@ -112,13 +112,29 @@ export const markAccountReauthRequired = async (account, reason = 'Reauthorizati
   return SocialAccount.findByIdAndUpdate(account._id, updates, { returnDocument: 'after' });
 };
 
+const HEALTHY_CHECK_INTERVAL_MS = 10 * 60 * 1000;
+
 const markAccountHealthy = async (account, updates = {}) => {
   if (!account?._id) return account;
+
+  const nextStatus = getExpiryStatus(updates.tokenExpiresAt || account.tokenExpiresAt);
+  const hasUpdates = Object.keys(updates).length > 0;
+  const lastCheckedMs = account.tokenLastCheckedAt ? new Date(account.tokenLastCheckedAt).getTime() : 0;
+  if (
+    !hasUpdates
+    && account.isConnected === true
+    && account.tokenStatus === nextStatus
+    && !account.tokenRefreshError
+    && Number.isFinite(lastCheckedMs)
+    && Date.now() - lastCheckedMs < HEALTHY_CHECK_INTERVAL_MS
+  ) {
+    return account;
+  }
 
   const payload = {
     ...updates,
     isConnected: true,
-    tokenStatus: getExpiryStatus(updates.tokenExpiresAt || account.tokenExpiresAt),
+    tokenStatus: nextStatus,
     tokenRefreshError: '',
     tokenLastCheckedAt: new Date(),
   };

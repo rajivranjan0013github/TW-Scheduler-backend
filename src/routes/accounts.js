@@ -623,19 +623,22 @@ router.post('/campaign-channels', protect, resolveHandlerPreview, async (req, re
       return res.status(404).json({ message: 'Campaign not found.' });
     }
     const normalized = normalizeChannelHandle(requestedHandle);
+    const escapedHandle = normalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     let assignedUser = null;
     if (assignedHandlerEmail) {
       assignedUser = await User.findOne({ email: assignedHandlerEmail.trim().toLowerCase() }).select('_id').lean();
     }
+    const allowedOwnerIds = [req.user._id, ...(assignedUser?._id ? [assignedUser._id] : [])];
     const matchingAccount = await SocialAccount.findOne({
       platform,
+      userId: { $in: allowedOwnerIds },
       isConnected: { $ne: false },
       $or: [
-        { username: new RegExp(`^@?${normalized}$`, 'i') },
-        { name: new RegExp(`^@?${normalized}$`, 'i') },
-        { accountId: new RegExp(`^@?${normalized}$`, 'i') },
+        { username: new RegExp(`^@?${escapedHandle}$`, 'i') },
+        { name: new RegExp(`^@?${escapedHandle}$`, 'i') },
+        { accountId: new RegExp(`^@?${escapedHandle}$`, 'i') },
       ],
-    }).lean();
+    }).select('_id name').lean();
 
     const channel = await CampaignChannel.findOneAndUpdate(
       { campaignId, platform, normalizedHandle: normalized },

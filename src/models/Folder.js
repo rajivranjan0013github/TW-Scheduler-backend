@@ -52,5 +52,6 @@ const FolderSchema = new mongoose.Schema({
 
 FolderSchema.index({ campaignId: 1, tags: 1 });
 FolderSchema.index({ scope: 1, parentFolderId: 1, name: 1 });
+FolderSchema.index({ parentFolderId: 1 });
 
 export default mongoose.models.Folder || mongoose.model('Folder', FolderSchema);

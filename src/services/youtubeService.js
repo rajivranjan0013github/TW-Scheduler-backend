@@ -154,12 +154,12 @@ export const publishToYoutube = async ({ account, media, caption, specifics }) =
   }
   assertYoutubeUploadDetails(specifics);
 
-  const freshAccount = await ensureFreshAccountToken(account, { force: true });
+  const freshAccount = await ensureFreshAccountToken(account);
   const accessToken = freshAccount.accessToken;
   const metadata = buildYoutubeMetadata({ caption, specifics });
 
 
-  const mediaRes = await fetch(media.url);
+  const mediaRes = await fetch(media.url, { signal: AbortSignal.timeout(120000) });
   if (!mediaRes.ok || !mediaRes.body) {
     throw new Error(`Failed to read video media from storage: ${mediaRes.status} ${mediaRes.statusText}`);
   }
@@ -176,11 +176,15 @@ export const publishToYoutube = async ({ account, media, caption, specifics }) =
       ...(contentLength ? { 'X-Upload-Content-Length': contentLength } : {}),
     },
     body: JSON.stringify(metadata),
+    signal: AbortSignal.timeout(30000),
   });
 
   if (!initRes.ok) {
     const errorData = await initRes.json().catch(() => ({}));
-    throw new Error(errorData.error?.message || 'Failed to initialize YouTube upload.');
+    const err = new Error(errorData.error?.message || 'Failed to initialize YouTube upload.');
+    err.status = initRes.status;
+    err.error = errorData.error;
+    throw err;
   }
 
   const uploadUrl = initRes.headers.get('location');
@@ -196,12 +200,16 @@ export const publishToYoutube = async ({ account, media, caption, specifics }) =
     },
     body: mediaRes.body,
     duplex: 'half',
+    signal: AbortSignal.timeout(300000),
   });
 
   const uploadData = await uploadRes.json().catch(() => ({}));
 
   if (!uploadRes.ok || !uploadData.id) {
-    throw new Error(uploadData.error?.message || 'YouTube video upload failed.');
+    const err = new Error(uploadData.error?.message || 'YouTube video upload failed.');
+    err.status = uploadRes.status;
+    err.error = uploadData.error;
+    throw err;
   }
 
   return uploadData.id;
@@ -211,10 +219,13 @@ export const fetchYoutubeVideoMetrics = async (account, videoIds = []) => {
   const uniqueVideoIds = [...new Set(videoIds.map(String).filter(Boolean))].slice(0, 50);
   if (uniqueVideoIds.length === 0) return new Map();
 
-  const freshAccount = await ensureFreshAccountToken(account, { force: true });
+  const freshAccount = await ensureFreshAccountToken(account);
   const response = await fetch(
     `https://www.googleapis.com/youtube/v3/videos?part=statistics&id=${uniqueVideoIds.join(',')}`,
-    { headers: { Authorization: `Bearer ${freshAccount.accessToken}` } }
+    {
+      headers: { Authorization: `Bearer ${freshAccount.accessToken}` },
+      signal: AbortSignal.timeout(20000),
+    }
   );
   const payload = await response.json();
   if (!response.ok) {
@@ -233,7 +244,7 @@ export const fetchYoutubeVideoMetrics = async (account, videoIds = []) => {
 };
 
 export const fetchYoutubeVideos = async (account, { limit = 25 } = {}) => {
-  const freshAccount = await ensureFreshAccountToken(account, { force: true });
+  const freshAccount = await ensureFreshAccountToken(account);
   const accessToken = freshAccount.accessToken;
   const channelId = freshAccount.accountId;
   const uploadsPlaylistId = channelId.replace(/^UC/, 'UU');
@@ -246,6 +257,7 @@ export const fetchYoutubeVideos = async (account, { limit = 25 } = {}) => {
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
+    signal: AbortSignal.timeout(20000),
   });
 
   const playlistData = await playlistRes.json();

@@ -539,6 +539,8 @@ export const runCreatorAutoPostedCheck = async ({ limit = 20 } = {}) => {
   };
 };
 
+let isCreatorAutoCheckRunning = false;
+
 export const startCreatorAutoCheckInterval = () => {
   const isEnabled = process.env.ENABLE_BACKGROUND_SYNC !== undefined
     ? process.env.ENABLE_BACKGROUND_SYNC === 'true'
@@ -554,10 +556,14 @@ export const startCreatorAutoCheckInterval = () => {
   }
 
   creatorAutoCheckIntervalId = setInterval(async () => {
+    if (isCreatorAutoCheckRunning) return;
+    isCreatorAutoCheckRunning = true;
     try {
       await runCreatorAutoPostedCheck();
     } catch (error) {
       console.error('[creator-auto-check] failed:', error.message);
+    } finally {
+      isCreatorAutoCheckRunning = false;
     }
   }, MANUAL_POST_AUTO_CHECK_INTERVAL_MS);
 };
@@ -999,7 +1005,7 @@ router.get('/', protect, resolveHandlerPreview, async (req, res) => {
     }
 
     const posts = await populateSchedulerPostList(
-      ScheduledPost.find(getSchedulerPostListQuery(campaignId, effectiveQuery))
+      ScheduledPost.find(getSchedulerPostListQuery(campaignId, effectiveQuery)).limit(500)
     );
     
     // Enrich with PublishedPost metrics
@@ -1055,11 +1061,18 @@ router.get('/', protect, resolveHandlerPreview, async (req, res) => {
 
     if (unmatchedPosts.length > 0) {
       const accountIds = getUniqueIds(unmatchedPosts.flatMap(p => p.socialAccountIds || []));
+      const timestamps = unmatchedPosts
+        .map((p) => new Date(p.manualPostedAt || p.scheduledAt).getTime())
+        .filter(Number.isFinite);
+      const minDate = timestamps.length ? new Date(Math.min(...timestamps) - 7 * 24 * 60 * 60 * 1000) : null;
+      const maxDate = timestamps.length ? new Date(Math.max(...timestamps) + 7 * 24 * 60 * 60 * 1000) : null;
       const candidatePubs = accountIds.length > 0
         ? await PublishedPost.find({
-            accountId: { $in: accountIds }
+            accountId: { $in: accountIds },
+            ...(minDate && maxDate ? { publishedAt: { $gte: minDate, $lte: maxDate } } : {}),
           })
           .select('accountId metaPostId latestViews latestLikes latestComments lastSyncedAt permalink viewsSource publishedAt content')
+          .limit(1000)
           .lean()
         : [];
       
@@ -2008,29 +2021,40 @@ router.post('/queue/bulk-update', protect, authorize('owner', 'admin', 'editor')
 
     await Promise.all(prepared.map(({ post }) => assertPostQueueEditable(post)));
 
+    const applyBulkUpdates = async (session = null) => {
+      const query = ScheduledPost.find({
+        _id: { $in: postIds },
+        campaignId,
+      });
+      if (session) query.session(session);
+      const transactionalPosts = await query;
+      if (transactionalPosts.length !== postIds.length) {
+        throw createHttpError(409, 'The queue changed while it was being edited. Refresh and try again.');
+      }
+
+      const transactionalById = new Map(
+        transactionalPosts.map((post) => [String(post._id), post])
+      );
+      for (const update of updates) {
+        const post = transactionalById.get(String(update.id));
+        if (!editableQueueStatuses.has(post.status)) {
+          throw createHttpError(409, 'A selected post started publishing while the queue was being edited.');
+        }
+        Object.assign(post, normalizeQueuePatch(post, update.patch));
+        await post.save(session ? { session } : undefined);
+      }
+    };
+
     const session = await ScheduledPost.db.startSession();
     try {
-      await session.withTransaction(async () => {
-        const transactionalPosts = await ScheduledPost.find({
-          _id: { $in: postIds },
-          campaignId,
-        }).session(session);
-        if (transactionalPosts.length !== postIds.length) {
-          throw createHttpError(409, 'The queue changed while it was being edited. Refresh and try again.');
-        }
-
-        const transactionalById = new Map(
-          transactionalPosts.map((post) => [String(post._id), post])
-        );
-        for (const update of updates) {
-          const post = transactionalById.get(String(update.id));
-          if (!editableQueueStatuses.has(post.status)) {
-            throw createHttpError(409, 'A selected post started publishing while the queue was being edited.');
-          }
-          Object.assign(post, normalizeQueuePatch(post, update.patch));
-          await post.save({ session });
-        }
-      });
+      await session.withTransaction(async () => applyBulkUpdates(session));
+    } catch (txError) {
+      const msg = String(txError?.message || '');
+      if (msg.includes('Transaction numbers are only allowed on a replica set member or mongos') || txError?.code === 20) {
+        await applyBulkUpdates(null);
+      } else {
+        throw txError;
+      }
     } finally {
       await session.endSession();
     }
@@ -2431,13 +2455,14 @@ router.get('/creator/posts', protect, resolveHandlerPreview, async (req, res) =>
         { campaignChannelIds: { $in: assignedChannelIds } },
       ],
     })
-      .populate('socialAccountIds')
+      .populate('socialAccountIds', 'name username platform avatarUrl isConnected tokenStatus userId')
       .populate({
         path: 'campaignChannelIds',
-        populate: { path: 'socialAccountId' },
+        populate: { path: 'socialAccountId', select: 'name username platform avatarUrl isConnected tokenStatus userId' },
       })
       .populate('mediaIds')
       .sort({ scheduledAt: 1 })
+      .limit(500)
       .lean();
 
     res.status(200).json(posts.map((post) => ({
