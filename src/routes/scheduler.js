@@ -153,7 +153,8 @@ const getUniqueIds = (items = []) => (
 const activeQueueStatuses = ['scheduled', 'manual_ready', 'downloaded', 'publishing', 'paused'];
 const editableQueueStatuses = new Set(['scheduled', 'manual_ready', 'downloaded', 'paused']);
 const allowedQueuePatchKeys = new Set(['scheduledAt', 'caption', 'status']);
-const MANUAL_POST_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const MANUAL_POST_EARLY_WINDOW_MS = 15 * 60 * 1000;
+const TODAY_TRACKING_RECENT_WINDOW_MS = 6 * 60 * 60 * 1000;
 let creatorAutoCheckIntervalId = null;
 
 const createHttpError = (statusCode, message) => {
@@ -295,68 +296,20 @@ const getLatestVerifiedPublishedAt = (matchingPosts = []) => (
 );
 
 const getManualPostCooldown = async (post) => {
-  const accountIds = getUniqueIds(getPostConnectedAccountIds(post));
-  const campaignChannelIds = getUniqueIds(idsToStrings(post.campaignChannelIds));
-  if (accountIds.length === 0 && campaignChannelIds.length === 0) return null;
+  // Queue scheduledAt is the single source of truth for manual post availability.
+  const scheduledAtDate = post?.scheduledAt ? new Date(post.scheduledAt) : null;
+  const scheduledAtMs = scheduledAtDate ? scheduledAtDate.getTime() : NaN;
+  if (!Number.isFinite(scheduledAtMs)) return null;
 
-  const cooldownStart = new Date(Date.now() - MANUAL_POST_COOLDOWN_MS);
-  const [latestProviderPost, latestManualPost] = await Promise.all([
-    accountIds.length > 0
-      ? PublishedPost.findOne({
-        accountId: { $in: accountIds },
-        publishedAt: { $gte: cooldownStart },
-      })
-        .select('accountId publishedAt platform metaPostId')
-        .sort({ publishedAt: -1 })
-        .lean()
-      : null,
-    ScheduledPost.findOne({
-      _id: { $ne: post._id },
-      status: 'posted_manual',
-      manualPostedAt: { $gte: cooldownStart },
-      $or: [
-        ...(accountIds.length > 0 ? [{ socialAccountIds: { $in: accountIds } }] : []),
-        ...(campaignChannelIds.length > 0 ? [{ campaignChannelIds: { $in: campaignChannelIds } }] : []),
-      ],
-    })
-      .select('socialAccountIds campaignChannelIds manualPostedAt scheduleMode')
-      .sort({ manualPostedAt: -1 })
-      .lean(),
-  ]);
+  const unlocksAtMs = scheduledAtMs - MANUAL_POST_EARLY_WINDOW_MS;
+  const nowMs = Date.now();
+  if (unlocksAtMs <= nowMs) return null;
 
-  const providerPublishedAt = latestProviderPost?.publishedAt ? new Date(latestProviderPost.publishedAt) : null;
-  const manualPublishedAt = latestManualPost?.manualPostedAt ? new Date(latestManualPost.manualPostedAt) : null;
-  const latestPost = manualPublishedAt && (!providerPublishedAt || manualPublishedAt > providerPublishedAt)
-    ? {
-      accountId: latestManualPost.socialAccountIds?.[0] || '',
-      campaignChannelId: latestManualPost.campaignChannelIds?.[0] || '',
-      platform: '',
-      metaPostId: '',
-      lastPublishedAt: latestManualPost.manualPostedAt,
-      source: 'manual',
-    }
-    : latestProviderPost
-      ? {
-        accountId: latestProviderPost.accountId,
-        campaignChannelId: '',
-        platform: latestProviderPost.platform || '',
-        metaPostId: latestProviderPost.metaPostId || '',
-        lastPublishedAt: latestProviderPost.publishedAt,
-        source: 'provider',
-      }
-      : null;
-
-  if (!latestPost?.lastPublishedAt) return null;
-  const unlocksAt = new Date(new Date(latestPost.lastPublishedAt).getTime() + MANUAL_POST_COOLDOWN_MS);
   return {
-    accountId: String(latestPost.accountId || ''),
-    campaignChannelId: String(latestPost.campaignChannelId || ''),
-    platform: latestPost.platform,
-    metaPostId: latestPost.metaPostId,
-    source: latestPost.source,
-    lastPublishedAt: latestPost.lastPublishedAt,
-    unlocksAt,
-    remainingMs: Math.max(0, unlocksAt.getTime() - Date.now()),
+    source: 'schedule',
+    scheduledAt: scheduledAtDate,
+    unlocksAt: new Date(unlocksAtMs),
+    remainingMs: Math.max(0, unlocksAtMs - nowMs),
   };
 };
 
@@ -1662,7 +1615,7 @@ router.post('/:id/downloaded', protect, resolveHandlerPreview, async (req, res) 
     );
     if (cooldown && !hasCooldownBypass) {
       return res.status(429).json({
-        message: 'Please wait 6 hours between posts on this account.',
+        message: 'This post is not ready yet according to its scheduled time. Use "Allow next post now" to share early.',
         cooldown,
       });
     }
@@ -1908,7 +1861,7 @@ router.post('/:id/cooldown-bypass', protect, resolveHandlerPreview, async (req, 
 
     const cooldown = await getManualPostCooldown(post);
     if (!cooldown) {
-      return res.status(409).json({ message: 'This post does not currently have an active cooldown.' });
+      return res.status(409).json({ message: 'This post is already available to share.' });
     }
 
     post.cooldownBypassGrantedAt = new Date();
@@ -2351,7 +2304,7 @@ router.get('/creator/today-tracking', protect, resolveHandlerPreview, async (req
       .select('accountId metaPostId platform content mediaUrl videoUrl mediaType facebookVideoId permalink publishedAt lastSyncedAt')
       .sort({ publishedAt: -1 })
       .lean();
-    const cooldownStart = new Date(Date.now() - MANUAL_POST_COOLDOWN_MS);
+    const cooldownStart = new Date(Date.now() - TODAY_TRACKING_RECENT_WINDOW_MS);
     const recentPosts = await PublishedPost.find({
       accountId: { $in: accountIds },
       publishedAt: { $gte: cooldownStart, $lte: to },
